@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using MUTEit.Core.Audio;
+using MUTEit.Core.Diagnostics;
 using MUTEit.Core.Ipc;
 using MUTEit.Core.Localization;
 using MUTEit.Core.Settings;
@@ -31,6 +32,18 @@ internal sealed class TrayContext : ApplicationContext
     private readonly TrayPipeServer _pipe;
     private readonly WinFormsTimer _updateTimer = new() { Interval = 2 * 60 * 1000 };
     private readonly WinFormsTimer _refreshTimer = new() { Interval = 1500 };
+    private readonly WinFormsTimer _displayTimer = new() { Interval = 500 };
+    private readonly WinFormsTimer _hookWatchdog = new() { Interval = 20_000 };
+
+    // Optional watchers – each timer only runs while its switch is on.
+    private readonly WinFormsTimer _levelTimer = new() { Interval = 300 };
+    private readonly WinFormsTimer _fullscreenTimer = new() { Interval = 1500 };
+    private readonly WinFormsTimer _speakTimer = new() { Interval = 100 };
+    private bool _hiddenByFullscreen;
+    private int _speakTicks;
+    private long _lastSpeakHint;
+    private SynchronizationContext? _uiContext;
+    private bool _uiQueued;
     private readonly Font _font = new("Segoe UI", 9f);
     private readonly Font _boldFont = new("Segoe UI", 9f, FontStyle.Bold);
 
@@ -68,8 +81,10 @@ internal sealed class TrayContext : ApplicationContext
     {
         var firstRun = !File.Exists(_store.FilePath);
         _settings = _store.Load();
+        AppLog.Configure(_store.Directory, _settings.LogEnabled);
+        AppLog.Info($"tray start {CurrentVersion}, Windows {Environment.OSVersion.Version}, portable={SettingsStore.IsPortable}");
         Loc.SetLanguage(_settings.Language);
-        _palette = TrayPalette.Create(SystemState.IsDark(_settings.Theme), SystemState.Accent(_settings));
+        _palette = TrayPalette.Create(_settings.Theme, SystemState.Accent(_settings));
         _renderer = new MenuRenderer(_palette);
         _icons.LoadCustom(_settings);
 
@@ -77,6 +92,7 @@ internal sealed class TrayContext : ApplicationContext
 
         // Creating the menu (a Control) installs the Windows Forms synchronisation context.
         var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        _uiContext = ui;
 
         _notify = new NotifyIcon { ContextMenuStrip = _menu, Visible = false };
         _notify.MouseClick += OnTrayClick;
@@ -89,12 +105,25 @@ internal sealed class TrayContext : ApplicationContext
         };
 
         _mic = new MicrophoneController(ui);
-        _mic.Changed += UpdateUi;
+        _mic.Changed += RequestUi;
+        _mic.Changed += OnMicChanged;
+        _levelTimer.Tick += (_, _) =>
+        {
+            _levelTimer.Stop();
+            if (_settings.LockLevel && _mic.EnforceLevel(_settings.LockedLevel))
+            {
+                AppLog.Info($"microphone level reset to {_settings.LockedLevel} %");
+            }
+        };
+        _fullscreenTimer.Tick += (_, _) => CheckFullscreen();
+        _speakTimer.Tick += (_, _) => CheckSpeaking();
         _mic.Select(_settings.Microphone);
 
         _hotkeys = new HotkeyService(ui);
         _hotkeys.Pressed += () => Apply(MuteLogic.OnHotkeyPressed(_settings.Mode), MuteSource.Hotkey);
         _hotkeys.Released += () => Apply(MuteLogic.OnHotkeyReleased(_settings.Mode), MuteSource.Hotkey);
+        _hotkeys.MutePressed += () => Apply(MuteAction.Mute, MuteSource.Hotkey);
+        _hotkeys.UnmutePressed += () => Apply(MuteAction.Unmute, MuteSource.Hotkey);
         _hotkeys.Apply(_settings);
 
         _pipe = new TrayPipeServer(ui, Handle);
@@ -104,12 +133,30 @@ internal sealed class TrayContext : ApplicationContext
         _updateTimer.Start();
         _refreshTimer.Tick += (_, _) =>
         {
+            // Resume / unlock / new session: hooks and endpoints may be gone – rebuild both.
             _refreshTimer.Stop();
+            AppLog.Info("refresh after resume / unlock");
             _hotkeys.Reinstall();
             _mic.Refresh();
             _overlayKey = null;
             UpdateUi();
         };
+        _displayTimer.Tick += (_, _) =>
+        {
+            // Monitor added / removed, resolution, scaling or work area changed: only the overlay moves.
+            _displayTimer.Stop();
+            AppLog.Info($"display change: {Screen.AllScreens.Length} screen(s)");
+            _overlayKey = null;
+            UpdateUi();
+        };
+        _hookWatchdog.Tick += (_, _) =>
+        {
+            if (_hotkeys.CheckAlive() is { } reason)
+            {
+                AppLog.Info($"hotkey hook reinstalled ({reason})");
+            }
+        };
+        _hookWatchdog.Start();
 
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -123,12 +170,13 @@ internal sealed class TrayContext : ApplicationContext
 
         _pipe.Start();
         UpdateUi();
+        UpdateWatchers();
         _notify.Visible = true;
 
-        // "Start with Windows" is on by default: switched on exactly once. Later the user's choice is kept.
+        // "Start with Windows": start value (on, installer / machine defaults) applied exactly once. Later the user's choice is kept.
         if (!_settings.AutostartInitialized)
         {
-            Autostart.Set(true);
+            Autostart.Set(_settings.AutostartDefault);
             _settings = _store.Update(s => s.AutostartInitialized = true);
             UpdateUi();
         }
@@ -146,6 +194,11 @@ internal sealed class TrayContext : ApplicationContext
     /// <summary>Crash handler: leave the microphone in the configured exit state.</summary>
     public void EmergencyExit()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         try
         {
             ApplyExitState();
@@ -156,19 +209,8 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    public static void LogError(Exception ex)
-    {
-        try
-        {
-            var dir = SettingsStore.DefaultDirectory();
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "error.log"), $"{DateTimeOffset.Now:O} {ex}{Environment.NewLine}");
-        }
-        catch (Exception)
-        {
-            // nothing left to do
-        }
-    }
+    /// <summary>Unhandled exception: always written to muteit.log (also with the log switch off).</summary>
+    public static void LogError(Exception ex) => AppLog.Fatal("unhandled exception", ex);
 
     /// <summary>Runs once (Windows Forms disposes the context itself, the host again as a safety net).</summary>
     protected override void Dispose(bool disposing)
@@ -189,6 +231,11 @@ internal sealed class TrayContext : ApplicationContext
             Loc.Changed -= OnLanguageChanged;
             _updateTimer.Dispose();
             _refreshTimer.Dispose();
+            _displayTimer.Dispose();
+            _hookWatchdog.Dispose();
+            _levelTimer.Dispose();
+            _fullscreenTimer.Dispose();
+            _speakTimer.Dispose();
             _pipe.Dispose();
             _hotkeys.Dispose();
             _sounds.Dispose();
@@ -241,7 +288,7 @@ internal sealed class TrayContext : ApplicationContext
         }
 
         _exitApplied = true;
-        Apply(MuteLogic.OnExit(_settings.ExitState), MuteSource.Exit);
+        Apply(MuteLogic.OnExit(_settings.ExitState, _settings.Mode), MuteSource.Exit);
     }
 
     // ------------------------------------------------------------------ Menu
@@ -347,7 +394,7 @@ internal sealed class TrayContext : ApplicationContext
             m.ShowCheckMargin = false;
         }
 
-        dropDown.Opened += (_, _) => SystemState.RoundCorners(dropDown.Handle);
+        dropDown.Opened += (_, _) => SystemState.RoundCorners(dropDown.Handle, border: _palette.BorderRgb);
         return dropDown;
     }
 
@@ -442,6 +489,25 @@ internal sealed class TrayContext : ApplicationContext
 
     // ------------------------------------------------------------------ UI state
 
+    /// <summary>
+    /// Coalesces bursts (level changes from the Windows sound settings, device events) into one UI update per
+    /// message-loop turn – the menu, icons and overlay are not rebuilt dozens of times per second.
+    /// </summary>
+    private void RequestUi()
+    {
+        if (_uiQueued || _uiContext is null)
+        {
+            return;
+        }
+
+        _uiQueued = true;
+        _uiContext.Post(_ =>
+        {
+            _uiQueued = false;
+            UpdateUi();
+        }, null);
+    }
+
     private void UpdateUi()
     {
         if (_exiting || _disposed)
@@ -504,14 +570,14 @@ internal sealed class TrayContext : ApplicationContext
         var size = SystemInformation.SmallIconSize.Width;
         var light = SystemState.IsTaskbarLight();
         var iconState = IconFactory.StateOf(state);
-        var key = $"{iconState}|{light}|{size}|{_palette.Accent.ToArgb()}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}";
+        var key = $"{iconState}|{light}|{size}|{_palette.Accent.ToArgb()}|{_settings.StatusAccent}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}";
         if (key == _trayIconKey)
         {
             return;
         }
 
         var old = _trayIcon;
-        _trayIcon = _icons.StateIcon(iconState, _palette, light, size);
+        _trayIcon = _icons.StateIcon(iconState, _palette.ForStatus(_settings.StatusAccent), light, size);
         _notify.Icon = _trayIcon;
         old?.Dispose();
         _trayIconKey = key;
@@ -546,7 +612,7 @@ internal sealed class TrayContext : ApplicationContext
             return;
         }
 
-        if (!MuteLogic.OverlayVisible(_settings, state))
+        if (!MuteLogic.OverlayVisible(_settings, state) || _hiddenByFullscreen)
         {
             _overlay?.HideOverlay();
             return;
@@ -578,11 +644,11 @@ internal sealed class TrayContext : ApplicationContext
         var location = OverlayLocation(out var dpi);
         var size = (int)Math.Round(_settings.OverlaySize * dpi / 96.0);
         var iconState = IconFactory.StateOf(state);
-        var key = $"{iconState}|{size}|{_settings.OverlayOpacity}|{_palette.Accent.ToArgb()}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}|{location}|{_settings.OverlayStyle}";
+        var key = $"{iconState}|{size}|{_settings.OverlayOpacity}|{_palette.Accent.ToArgb()}|{_settings.StatusAccent}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}|{location}|{_settings.OverlayStyle}";
         if (key != _overlayKey)
         {
             _overlay.Location = location;
-            _overlay.SetImage(_icons.OverlayBitmap(iconState, _palette, size, _settings.OverlayStyle), _settings.OverlayOpacity);
+            _overlay.SetImage(_icons.OverlayBitmap(iconState, _palette.ForStatus(_settings.StatusAccent), size, _settings.OverlayStyle), _settings.OverlayOpacity);
             _overlayKey = key;
         }
 
@@ -633,7 +699,7 @@ internal sealed class TrayContext : ApplicationContext
         for (var i = 0; i < screens.Length; i++)
         {
             var b = screens[i].Bounds;
-            var name = Loc.F("ScreenFmt", i + 1, b.Width, b.Height) + (screens[i].Primary ? " · " + Loc.T("ScreenPrimary") : string.Empty);
+            var name = Loc.F("ScreenFmt", i + 1, b.Width, b.Height) + (screens[i].Primary ? " ★" : string.Empty);
             list.Add(new ScreenInfo(screens[i].DeviceName, name, screens[i].Primary));
         }
 
@@ -693,7 +759,7 @@ internal sealed class TrayContext : ApplicationContext
         var size = SystemInformation.IconSize.Width;
         var light = SystemState.IsTaskbarLight();
         var title = Loc.F("TaskbarTitleFmt", StatusText(state));
-        var key = $"{iconState}|{size}|{light}|{_palette.Accent.ToArgb()}|{title}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}";
+        var key = $"{iconState}|{size}|{light}|{_palette.Accent.ToArgb()}|{_settings.StatusAccent}|{title}|{_settings.IconMode}|{_settings.GeneralIconPath}|{_settings.MutedIconPath}|{_settings.UnmutedIconPath}";
         if (key == _taskbarKey)
         {
             return;
@@ -701,13 +767,13 @@ internal sealed class TrayContext : ApplicationContext
 
         _taskbar.Text = title;
         var oldIcon = _taskbarIcon;
-        _taskbarIcon = _icons.StateIcon(iconState, _palette, light, size);
+        _taskbarIcon = _icons.StateIcon(iconState, _palette.ForStatus(_settings.StatusAccent), light, size);
         _taskbar.Icon = _taskbarIcon;
         oldIcon?.Dispose();
 
-        // Badge: red (with slash) = muted, accent = live. Visible also on a pinned button.
+        // Badge: red = muted, accent = live. Visible also on a pinned button.
         var oldBadge = _taskbarBadge;
-        _taskbarBadge = _icons.BadgeIcon(iconState, _palette);
+        _taskbarBadge = _icons.BadgeIcon(iconState, _palette.ForStatus(_settings.StatusAccent));
         Shell.SetOverlayIcon(_taskbar.Handle, _taskbarBadge.Handle, StatusText(state));
         oldBadge?.Dispose();
         _taskbarKey = key;
@@ -751,6 +817,7 @@ internal sealed class TrayContext : ApplicationContext
         var before = _settings;
         _settings = _store.Load();
         Loc.SetLanguage(_settings.Language);
+        AppLog.Configure(_store.Directory, _settings.LogEnabled);
         ApplySettings(before);
         if (before.Mode != _settings.Mode)
         {
@@ -775,18 +842,119 @@ internal sealed class TrayContext : ApplicationContext
             _icons.LoadCustom(_settings);
         }
 
-        if (before.Theme != _settings.Theme || before.UseWindowsAccent != _settings.UseWindowsAccent)
+        if (before.Theme != _settings.Theme || before.UseWindowsAccent != _settings.UseWindowsAccent || before.StatusAccent != _settings.StatusAccent)
         {
             RefreshPalette();
         }
 
         _overlayKey = null;
+        UpdateWatchers();
         UpdateUi();
+    }
+
+    // ------------------------------------------------------------------ Optional watchers
+
+    /// <summary>Starts / stops the timers of "lock level", "hide in full screen" and "speaking while muted".</summary>
+    private void UpdateWatchers()
+    {
+        if (_settings.LockLevel)
+        {
+            _levelTimer.Start();
+        }
+
+        if (_settings.OverlayEnabled && _settings.OverlayHideFullscreen)
+        {
+            _fullscreenTimer.Start();
+        }
+        else
+        {
+            _fullscreenTimer.Stop();
+            if (_hiddenByFullscreen)
+            {
+                _hiddenByFullscreen = false;
+                _overlayKey = null;
+            }
+        }
+
+        UpdateSpeakTimer();
+    }
+
+    private void OnMicChanged()
+    {
+        // Another program changed the level: set it back a moment later (a slider drag ends first).
+        if (_settings.LockLevel)
+        {
+            _levelTimer.Stop();
+            _levelTimer.Start();
+        }
+
+        UpdateSpeakTimer();
+    }
+
+    /// <summary>The peak meter is only read while muted and the hint is switched on.</summary>
+    private void UpdateSpeakTimer()
+    {
+        if (_settings.SpeakingHint && _mic.State == MicState.Muted)
+        {
+            _speakTimer.Start();
+        }
+        else
+        {
+            _speakTimer.Stop();
+            _speakTicks = 0;
+        }
+    }
+
+    /// <summary>Hides the overlay while a full-screen window covers its screen (or in presentation mode).</summary>
+    private void CheckFullscreen()
+    {
+        var hidden = false;
+        if (SystemState.Fullscreen() is { } fullscreen)
+        {
+            var center = _overlay is { } o ? new Point(o.Left + (o.Width / 2), o.Top + (o.Height / 2)) : OverlayLocation(out _);
+            hidden = fullscreen.All || fullscreen.Screen.Contains(center.X, center.Y);
+        }
+
+        if (hidden != _hiddenByFullscreen)
+        {
+            _hiddenByFullscreen = hidden;
+            AppLog.Info(hidden ? "overlay hidden (full screen)" : "overlay shown again");
+            UpdateUi();
+        }
+    }
+
+    /// <summary>Speech while muted: about 0.4 s above the threshold → hint, at most every 20 s.</summary>
+    private void CheckSpeaking()
+    {
+        const float threshold = 0.06f;
+        if (_mic.State != MicState.Muted || _mic.PeakLevel() is not { } peak)
+        {
+            _speakTicks = 0;
+            return;
+        }
+
+        _speakTicks = peak > threshold ? _speakTicks + 1 : Math.Max(0, _speakTicks - 1);
+        if (_speakTicks < 4 || Environment.TickCount64 - _lastSpeakHint < 20_000)
+        {
+            return;
+        }
+
+        _speakTicks = 0;
+        _lastSpeakHint = Environment.TickCount64;
+        AppLog.Info("speaking while muted");
+        if (_overlay is { Visible: true })
+        {
+            _overlay.Flash();
+        }
+        else
+        {
+            _notify.ShowBalloonTip(4000, Loc.T("SpeakingHintTitle"), Loc.T("SpeakingHintText"), ToolTipIcon.Warning);
+        }
     }
 
     private void RefreshPalette()
     {
-        _palette = TrayPalette.Create(SystemState.IsDark(_settings.Theme), SystemState.Accent(_settings));
+        _palette = TrayPalette.Create(_settings.Theme, SystemState.Accent(_settings));
         _renderer.Palette = _palette;
         _icons.ClearCache();
         _trayIconKey = null;
@@ -810,6 +978,7 @@ internal sealed class TrayContext : ApplicationContext
         // Already open: bring it to the front.
         if (EventWaitHandle.TryOpenExisting(Program.SettingsShowEventName, out var show))
         {
+            AppLog.Info("settings window already running – bring to front");
             // The settings process may then take the foreground (otherwise Windows only flashes its button).
             Shell.AllowAnyForeground();
             using (show)
@@ -916,7 +1085,17 @@ internal sealed class TrayContext : ApplicationContext
                 Apply(MuteAction.Unmute, MuteSource.SettingsWindow);
                 break;
             case TrayCommand.SetVolume when request.Value is { } percent:
-                _mic.SetVolume(Math.Clamp(percent, 0, 100));
+                if (_settings.LockLevel)
+                {
+                    // Own slider: the new level is the locked one.
+                    _settings = _store.Update(s => s.LockedLevel = Math.Clamp(percent, 0, 100));
+                    _mic.EnforceLevel(_settings.LockedLevel);
+                }
+                else
+                {
+                    _mic.SetVolume(Math.Clamp(percent, 0, 100));
+                }
+
                 break;
             case TrayCommand.SuspendHotkey:
                 _hotkeys.Suspend(true);
@@ -987,25 +1166,62 @@ internal sealed class TrayContext : ApplicationContext
             RefreshPalette();
             UpdateUi();
         }
+        else if (e.Category is UserPreferenceCategory.Desktop or UserPreferenceCategory.Window)
+        {
+            // Work area changed (taskbar moved, auto-hide): corner positions move with it.
+            RestartTimer(_displayTimer);
+        }
     }
 
-    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => _refreshTimer.Start();
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => RestartTimer(_displayTimer);
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume)
+        switch (e.Mode)
         {
-            _refreshTimer.Start();
+            case PowerModes.Suspend:
+                AppLog.Info("suspend");
+                MuteForLock();
+                break;
+            case PowerModes.Resume:
+                AppLog.Info("resume");
+                RestartTimer(_refreshTimer);
+                break;
         }
     }
 
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect
-            or SessionSwitchReason.SessionLogon)
+        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
         {
-            _refreshTimer.Start();
+            AppLog.Info($"session: {e.Reason}");
+            MuteForLock();
         }
+        else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect
+                 or SessionSwitchReason.SessionLogon)
+        {
+            AppLog.Info($"session: {e.Reason}");
+            RestartTimer(_refreshTimer);
+        }
+    }
+
+    /// <summary>"Mute when locked": Win + L, disconnect of a remote session, sleep. Never unmutes by itself afterwards.</summary>
+    private void MuteForLock()
+    {
+        // A held push-to-talk key never sends its key-up into a locked session: forget it (releases = push default).
+        _hotkeys.Reinstall();
+        var action = MuteLogic.OnLock(_settings);
+        if (action != MuteAction.None)
+        {
+            Apply(action, MuteSource.Lock);
+        }
+    }
+
+    /// <summary>Debounce: the timer fires once after the last event of a burst.</summary>
+    private static void RestartTimer(WinFormsTimer timer)
+    {
+        timer.Stop();
+        timer.Start();
     }
 
     private void OnSessionEnding(object? sender, SessionEndingEventArgs e) => ApplyExitState();

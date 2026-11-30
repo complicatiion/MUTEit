@@ -8,9 +8,9 @@ namespace MUTEit.Platform.Windows;
 /// <summary>
 /// Global low-level keyboard and mouse hooks (WH_KEYBOARD_LL / WH_MOUSE_LL). Needed for push-to-talk (key up),
 /// mouse buttons, "ignore modifiers" and swallowing the hotkey – RegisterHotKey can do none of these.
-/// <para>Install it on a thread with a message loop (tray UI thread, Avalonia UI thread). The callbacks run on that
-/// thread and must return quickly: Windows silently removes a hook that is too slow (LowLevelHooksTimeout), so
-/// handlers only decide and post the real work.</para>
+/// <para>Install it on a thread with a message loop (tray: own <see cref="HookThread"/>, settings window: Avalonia UI
+/// thread). The callbacks run on that thread and must return quickly: Windows silently removes a hook that is too slow
+/// (LowLevelHooksTimeout), so handlers only decide and post the real work.</para>
 /// </summary>
 public sealed class InputHook : IDisposable
 {
@@ -34,6 +34,20 @@ public sealed class InputHook : IDisposable
 
     public bool IsInstalled => _keyboardHook != IntPtr.Zero;
 
+    /// <summary>GetTickCount of the last keyboard / mouse callback (watchdog: did Windows drop the hook?).</summary>
+    public uint LastCallbackTick => Volatile.Read(ref _lastCallback);
+
+    private uint _lastCallback;
+
+    /// <summary>Tick of the last user input in the session (any keyboard / mouse input).</summary>
+    public static uint LastInputTick()
+    {
+        var info = new NativeMethods.LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<NativeMethods.LASTINPUTINFO>() };
+        return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : 0;
+    }
+
+    public static uint Now => unchecked((uint)Environment.TickCount);
+
     /// <summary>Mouse hook only when a mouse button is used (it sees every mouse move otherwise).</summary>
     public bool WantMouse { get; private set; }
 
@@ -41,6 +55,7 @@ public sealed class InputHook : IDisposable
     public void Install(bool mouse)
     {
         Uninstall();
+        Volatile.Write(ref _lastCallback, Now);
         var module = NativeMethods.GetModuleHandle(null);
         _keyboardHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _keyboardProc, module, 0);
         if (_keyboardHook == IntPtr.Zero)
@@ -110,6 +125,7 @@ public sealed class InputHook : IDisposable
 
     private IntPtr KeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        Volatile.Write(ref _lastCallback, Now);
         if (nCode >= 0 && Key is { } handler)
         {
             var message = (int)wParam;
@@ -140,6 +156,7 @@ public sealed class InputHook : IDisposable
 
     private IntPtr MouseProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        Volatile.Write(ref _lastCallback, Now);
         if (nCode >= 0 && MouseButton is { } handler)
         {
             var message = (int)wParam;

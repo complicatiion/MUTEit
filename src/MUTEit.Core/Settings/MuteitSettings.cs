@@ -73,13 +73,27 @@ public enum IconMode
     Dedicated,
 }
 
+public static class ThemeModeExtensions
+{
+    /// <summary>Windows 11 style palette (Mica Dark / Mica Light).</summary>
+    public static bool IsMica(this ThemeMode mode) => mode is ThemeMode.MicaDark or ThemeMode.MicaLight;
+}
+
 public enum ThemeMode
 {
+    /// <summary>MUTEit graphite.</summary>
     Dark,
+
     Light,
 
-    /// <summary>Follows the Windows app mode.</summary>
+    /// <summary>Follows the Windows app mode (dark / light, never Mica).</summary>
     System,
+
+    /// <summary>Windows 11 neutral grey (default); with <see cref="MuteitSettings.Transparency"/> the real Mica backdrop.</summary>
+    MicaDark,
+
+    /// <summary>Windows 11 neutral light grey; with <see cref="MuteitSettings.Transparency"/> the real Mica backdrop.</summary>
+    MicaLight,
 }
 
 /// <summary>Special values of <see cref="MuteitSettings.Microphone"/> and <see cref="MuteitSettings.OutputDevice"/>.</summary>
@@ -104,7 +118,7 @@ public static class DeviceSelection
 /// <summary>User settings, stored as JSON (see <see cref="SettingsStore"/>).</summary>
 public sealed class MuteitSettings
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     public int Version { get; set; } = CurrentVersion;
 
@@ -132,6 +146,12 @@ public sealed class MuteitSettings
 
     /// <summary>The hotkey is swallowed: other applications do not see it.</summary>
     public bool SuppressHotkey { get; set; }
+
+    /// <summary>Extra hotkey that only mutes (null = none). Works in every mode.</summary>
+    public HotkeyBinding? MuteHotkey { get; set; }
+
+    /// <summary>Extra hotkey that only unmutes (null = none). Works in every mode.</summary>
+    public HotkeyBinding? UnmuteHotkey { get; set; }
 
     // ------------------------------------------------------------------ Sounds
 
@@ -171,6 +191,9 @@ public sealed class MuteitSettings
 
     public bool OverlayClickToggles { get; set; } = true;
 
+    /// <summary>Hide the overlay while a full-screen app, game or presentation runs on its screen. Off by default.</summary>
+    public bool OverlayHideFullscreen { get; set; }
+
     public OverlayStyle OverlayStyle { get; set; } = OverlayStyle.Microphone;
 
     /// <summary>Corner of <see cref="OverlayScreen"/>, or <see cref="OverlayAnchor.Free"/> for a dragged position.</summary>
@@ -199,13 +222,31 @@ public sealed class MuteitSettings
 
     // ------------------------------------------------------------------ Appearance and general
 
-    public ThemeMode Theme { get; set; } = ThemeMode.Dark;
+    public ThemeMode Theme { get; set; } = ThemeMode.MicaDark;
 
-    /// <summary>Mica background of the settings window (Windows 11, off by default).</summary>
+    /// <summary>Transparency effects (Mica backdrop in the Mica themes, Windows 11). Off by default; installer check box sets the start value.</summary>
     public bool Transparency { get; set; }
 
-    /// <summary>Use the Windows accent colour instead of Teal (falls back to Teal for red-like accents).</summary>
-    public bool UseWindowsAccent { get; set; }
+    /// <summary>Mute the microphone when the session is locked (Win + L) or the PC goes to sleep. Off by default.</summary>
+    public bool MuteOnLock { get; set; }
+
+    /// <summary>Keep the microphone level at <see cref="LockedLevel"/>: changes by other programs are reverted. Off by default.</summary>
+    public bool LockLevel { get; set; }
+
+    /// <summary>Level 0 – 100 kept by <see cref="LockLevel"/>.</summary>
+    public int LockedLevel { get; set; } = 80;
+
+    /// <summary>Hint when somebody speaks while muted (overlay flashes, otherwise a notification). Off by default.</summary>
+    public bool SpeakingHint { get; set; }
+
+    /// <summary>Diagnostic log (muteit.log in the settings folder, rotated). Off by default; crashes are always written.</summary>
+    public bool LogEnabled { get; set; }
+
+    /// <summary>Windows accent colour instead of Teal (Teal for red-like accents). On by default; installer check box sets the start value.</summary>
+    public bool UseWindowsAccent { get; set; } = true;
+
+    /// <summary>State symbols (tray, taskbar, overlay) show "live" in the accent colour. Off = MUTEit Teal (default); muted is always red.</summary>
+    public bool StatusAccent { get; set; }
 
     /// <summary>Windows notifications (balloon tips: first start, new version). Off by default.</summary>
     public bool Notifications { get; set; }
@@ -213,8 +254,11 @@ public sealed class MuteitSettings
     /// <summary>"auto", "en" or "de".</summary>
     public string Language { get; set; } = "auto";
 
-    /// <summary>The tray has switched on "Start with Windows" once (first start). Afterwards the user's choice is kept.</summary>
+    /// <summary>The tray has applied <see cref="AutostartDefault"/> once (first start). Afterwards the user's choice is kept.</summary>
     public bool AutostartInitialized { get; set; }
+
+    /// <summary>Start value of "Start with Windows" for the first tray start (installer / machine defaults).</summary>
+    public bool AutostartDefault { get; set; } = true;
 
     /// <summary>Daily check for new releases on GitHub (opt-in, off by default).</summary>
     public bool UpdateCheckEnabled { get; set; }
@@ -247,6 +291,12 @@ public sealed class MuteitSettings
             OverlayAnchor = OverlayX is not null && OverlayY is not null ? OverlayAnchor.Free : OverlayAnchor.BottomRight;
         }
 
+        // → 0.0.4: Mica Dark is the new default theme; the old "Dark" default moves along. Transparency stays as it was.
+        if (Version < 4 && Theme == ThemeMode.Dark)
+        {
+            Theme = ThemeMode.MicaDark;
+        }
+
         Version = CurrentVersion;
         if (string.IsNullOrWhiteSpace(Microphone))
         {
@@ -264,12 +314,16 @@ public sealed class MuteitSettings
         ExitState = Enum.IsDefined(ExitState) ? ExitState : ExitMicState.Keep;
         OverlayVisibility = Enum.IsDefined(OverlayVisibility) ? OverlayVisibility : OverlayVisibility.Always;
         IconMode = Enum.IsDefined(IconMode) ? IconMode : IconMode.Default;
-        Theme = Enum.IsDefined(Theme) ? Theme : ThemeMode.Dark;
+        Theme = Enum.IsDefined(Theme) ? Theme : ThemeMode.MicaDark;
 
         if (Hotkey is not null && !Hotkey.IsValid)
         {
             Hotkey = null;
         }
+
+        MuteHotkey = MuteHotkey is { IsValid: true } ? MuteHotkey : null;
+        UnmuteHotkey = UnmuteHotkey is { IsValid: true } ? UnmuteHotkey : null;
+        LockedLevel = Math.Clamp(LockedLevel, 0, 100);
 
         SoundVolume = Math.Clamp(SoundVolume, 0, 100);
         OverlaySize = Math.Clamp(OverlaySize, MinOverlaySize, MaxOverlaySize);

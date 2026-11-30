@@ -16,6 +16,11 @@ public partial class SettingsApp : Application
             ThemeManager.Apply(viewModel.Settings);
             var window = new MainWindow { DataContext = viewModel };
             ThemeManager.ApplyBackdrop(window, viewModel.Settings);
+            window.Opened += (_, _) =>
+            {
+                SettingsHost.MarkOpened();
+                Core.Diagnostics.AppLog.Info("settings window open");
+            };
             desktop.MainWindow = window;
         }
 

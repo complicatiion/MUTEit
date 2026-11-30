@@ -1,11 +1,13 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
+using MUTEit.Core.Settings;
 using MUTEit.Core.Theme;
+using MUTEit.Platform.Windows;
 
 namespace MUTEit.App.Tray;
 
-/// <summary>Colours of the tray menu, overlay and icons for one theme (dark = default) and accent.</summary>
+/// <summary>Colours of the tray menu, overlay and icons for one theme (Mica Dark = default) and accent.</summary>
 internal sealed record TrayPalette(
     bool Dark,
     Color Background,
@@ -19,16 +21,37 @@ internal sealed record TrayPalette(
     Color Muted,
     Color OnAccent)
 {
-    public static TrayPalette Create(bool dark, AccentSet accent)
+    /// <summary>Palette of the app theme: the tray menu always looks like the settings window (Mica themes: Windows 11 greys).</summary>
+    public static TrayPalette Create(ThemeMode theme, AccentSet accent)
     {
         static Color C(string hex) => ColorTranslator.FromHtml(hex);
         static Color R(Rgb rgb) => Color.FromArgb(rgb.R, rgb.G, rgb.B);
+        var dark = SystemState.IsDark(theme);
+        var red = R(AccentRules.MutedRed);
 
-        return dark
-            ? new TrayPalette(true, C("#1A1D23"), C("#2A2F38"), C("#343A45"), R(accent.Accent), R(accent.Soft),
-                C("#ECEFF4"), C("#A7B0BE"), C("#6B7383"), R(AccentRules.MutedRed), R(accent.OnAccent))
-            : new TrayPalette(false, C("#F9FAFB"), C("#E4E7EB"), C("#D5D9E0"), R(accent.Accent), R(accent.Soft),
-                C("#1A1D23"), C("#4B5563"), C("#9AA1AC"), R(AccentRules.MutedRed), R(accent.OnAccent));
+        return (theme.IsMica(), dark) switch
+        {
+            (true, true) => new TrayPalette(true, C("#2C2C2C"), C("#3A3A3A"), C("#454545"), R(accent.Accent), R(accent.Soft),
+                C("#FFFFFF"), C("#C8C8C8"), C("#7A7A7A"), red, R(accent.OnAccent)),
+            (true, false) => new TrayPalette(false, C("#F9F9F9"), C("#EBEBEB"), C("#E0E0E0"), R(accent.Accent), R(accent.Soft),
+                C("#1B1B1B"), C("#5D5D5D"), C("#A0A0A0"), red, R(accent.OnAccent)),
+            (false, true) => new TrayPalette(true, C("#1A1D23"), C("#2A2F38"), C("#343A45"), R(accent.Accent), R(accent.Soft),
+                C("#ECEFF4"), C("#A7B0BE"), C("#6B7383"), red, R(accent.OnAccent)),
+            _ => new TrayPalette(false, C("#F9FAFB"), C("#E4E7EB"), C("#D5D9E0"), R(accent.Accent), R(accent.Soft),
+                C("#1A1D23"), C("#4B5563"), C("#9AA1AC"), red, R(accent.OnAccent)),
+        };
+    }
+
+    public Rgb BorderRgb => new(Border.R, Border.G, Border.B);
+
+    /// <summary>
+    /// Palette for the state images (tray icon, taskbar, overlay): "live" = MUTEit Teal unless the accent is wanted
+    /// (<see cref="MuteitSettings.StatusAccent"/>). Menus keep the real accent.
+    /// </summary>
+    public TrayPalette ForStatus(bool useAccent)
+    {
+        static Color R(Rgb rgb) => Color.FromArgb(rgb.R, rgb.G, rgb.B);
+        return useAccent ? this : this with { Accent = R(AccentRules.Live), OnAccent = R(AccentRules.OnLive) };
     }
 }
 
@@ -65,6 +88,12 @@ internal sealed class MenuRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
     {
+        // Windows 11 rounds the menu window and draws its frame in the palette colour (SystemState.RoundCorners).
+        if (SystemState.IsWindows11)
+        {
+            return;
+        }
+
         using var pen = new Pen(_palette.Border);
         var r = e.AffectedBounds;
         e.Graphics.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);

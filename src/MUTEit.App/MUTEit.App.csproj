@@ -100,7 +100,7 @@
       <MuteitBuildScript>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\build\build.ps1'))</MuteitBuildScript>
       <MuteitSourceDir>$([System.IO.Path]::GetFullPath('$(TargetDir)').TrimEnd('\'))</MuteitSourceDir>
     </PropertyGroup>
-    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MuteitBuildScript)&quot; -InstallerOnly -SourceDir &quot;$(MuteitSourceDir)&quot;" />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MuteitBuildScript)&quot; -PackagesOnly -SourceDir &quot;$(MuteitSourceDir)&quot;" />
   </Target>
 
 </Project>

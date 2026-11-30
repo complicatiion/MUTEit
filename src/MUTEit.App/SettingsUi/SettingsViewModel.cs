@@ -64,6 +64,11 @@ public enum PillState
 public sealed partial class SettingsViewModel : ObservableObject
 {
     private readonly SettingsStore _store = new();
+
+    /// <summary>Settings locked by the administrator (%ProgramData%\MUTEit\defaults.json): <c>{Binding Editable[Mode]}</c>.</summary>
+    public SettingLocks Editable => new(_store.Defaults);
+
+    public bool HasLockedSettings => _store.Defaults.Locked.Count > 0;
     private readonly DispatcherTimer _poll = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _saveLater = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DispatcherTimer _volumeLater = new() { Interval = TimeSpan.FromMilliseconds(120) };
@@ -99,6 +104,28 @@ public sealed partial class SettingsViewModel : ObservableObject
         InitGeneral();
         _poll.Start();
         _ = RefreshStatusAsync();
+    }
+
+    /// <summary>
+    /// Minimised window: no polling of the tray (no pipe round trip every second); on restore one refresh right away.
+    /// </summary>
+    public void SetActive(bool active)
+    {
+        if (active == _poll.IsEnabled)
+        {
+            return;
+        }
+
+        if (active)
+        {
+            _poll.Start();
+            _ = RefreshStatusAsync();
+            PickUpExternalChanges();
+        }
+        else
+        {
+            _poll.Stop();
+        }
     }
 
     /// <summary>Current settings (as last loaded or saved).</summary>
@@ -248,12 +275,14 @@ public sealed partial class SettingsViewModel : ObservableObject
             SelectedMicrophone = MicOptions.FirstOrDefault(o => o.Value == s.Microphone) ?? AddMissingMicrophone(s);
             InitialStateIndex = (int)s.InitialState;
             ExitStateIndex = (int)s.ExitState;
+            MuteOnLock = s.MuteOnLock;
+            LockLevel = s.LockLevel;
+            SpeakingHint = s.SpeakingHint;
 
             Mode = s.Mode;
             IgnoreModifiers = s.IgnoreModifiers;
             SuppressHotkey = s.SuppressHotkey;
-            HotkeyText = HotkeyDisplay(s.Hotkey);
-            OnPropertyChanged(nameof(HasHotkey));
+            RefreshHotkeyTexts(s);
 
             LoadSounds(s);
             LoadDisplay(s);
@@ -275,8 +304,6 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private string _stateHeadline = string.Empty;
 
-    [ObservableProperty]
-    private string _stateDetail = string.Empty;
 
     [ObservableProperty]
     private string _activeMicrophone = string.Empty;
@@ -301,6 +328,18 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     [ObservableProperty]
     private int _exitStateIndex;
+
+    /// <summary>Mute when the session is locked or the PC goes to sleep.</summary>
+    [ObservableProperty]
+    private bool _muteOnLock;
+
+    /// <summary>Keep the level: other programs cannot change it.</summary>
+    [ObservableProperty]
+    private bool _lockLevel;
+
+    /// <summary>Hint when speaking while muted.</summary>
+    [ObservableProperty]
+    private bool _speakingHint;
 
     public ObservableCollection<DeviceOption> MicOptions { get; } = [];
 
@@ -377,6 +416,24 @@ public sealed partial class SettingsViewModel : ObservableObject
             Save(s => s.ExitState = (ExitMicState)Math.Clamp(value, 0, 2));
         }
     }
+
+    partial void OnMuteOnLockChanged(bool value) => Save(s => s.MuteOnLock = value);
+
+    partial void OnLockLevelChanged(bool value)
+    {
+        // Switched on: the current level is the one to keep.
+        var level = CanSetVolume ? (int)Math.Round(MicVolume) : (int?)null;
+        Save(s =>
+        {
+            s.LockLevel = value;
+            if (value && level is { } l)
+            {
+                s.LockedLevel = l;
+            }
+        });
+    }
+
+    partial void OnSpeakingHintChanged(bool value) => Save(s => s.SpeakingHint = value);
 
     [RelayCommand]
     private async Task ToggleMicAsync() => ApplyStatus((await TrayClient.SendAsync(new TrayRequest(TrayCommand.Toggle)))?.Status);
@@ -460,7 +517,6 @@ public sealed partial class SettingsViewModel : ObservableObject
             if (status is null)
             {
                 StateHeadline = Loc.T("StTrayOff");
-                StateDetail = Loc.T("TrayNotRunning");
                 IsMuted = false;
                 IsUnavailable = true;
                 CanSetVolume = false;
@@ -478,7 +534,6 @@ public sealed partial class SettingsViewModel : ObservableObject
                 _ => Loc.T("StUnavailable"),
             };
 
-            StateDetail = Names.Mode(status.Mode);
             ActiveMicrophone = status.DeviceName is { Length: > 0 } name ? name : Loc.T("StUnavailable");
             UpdateScreens(status.Screens);
 
@@ -596,7 +651,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     public bool IsModePtm { get => Mode == MuteMode.PushToMute; set => SetMode(value, MuteMode.PushToMute); }
 
-    public string RecorderHint => Loc.T(IsRecording ? "RecorderRecording" : "RecorderClick");
+    public string RecorderHint => Loc.T(IsRecordingMain ? "RecorderRecording" : "RecorderClick");
 
     public bool HasHotkey => Settings.Hotkey is not null;
 
@@ -620,19 +675,56 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnSuppressHotkeyChanged(bool value) => Save(s => s.SuppressHotkey = value);
 
-    partial void OnIsRecordingChanged(bool value) => OnPropertyChanged(nameof(RecorderHint));
+    partial void OnIsRecordingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(RecorderHint));
+        OnPropertyChanged(nameof(IsRecordingMain));
+        OnPropertyChanged(nameof(IsRecordingMute));
+        OnPropertyChanged(nameof(IsRecordingUnmute));
+    }
 
-    /// <summary>Click on the hotkey box: start recording (a second click cancels).</summary>
+    /// <summary>Hotkey that is recorded right now.</summary>
+    private HotkeyTarget _recordTarget;
+
+    [ObservableProperty]
+    private string _muteHotkeyText = string.Empty;
+
+    [ObservableProperty]
+    private string _unmuteHotkeyText = string.Empty;
+
+    public bool IsRecordingMain => IsRecording && _recordTarget == HotkeyTarget.Main;
+
+    public bool IsRecordingMute => IsRecording && _recordTarget == HotkeyTarget.Mute;
+
+    public bool IsRecordingUnmute => IsRecording && _recordTarget == HotkeyTarget.Unmute;
+
+    public bool HasMuteHotkey => Settings.MuteHotkey is not null;
+
+    public bool HasUnmuteHotkey => Settings.UnmuteHotkey is not null;
+
+    /// <summary>Click on a hotkey box: start recording (a second click cancels).</summary>
     [RelayCommand]
-    private async Task RecordHotkeyAsync()
+    private Task RecordHotkeyAsync() => StartRecordingAsync(HotkeyTarget.Main);
+
+    [RelayCommand]
+    private Task RecordMuteHotkeyAsync() => StartRecordingAsync(HotkeyTarget.Mute);
+
+    [RelayCommand]
+    private Task RecordUnmuteHotkeyAsync() => StartRecordingAsync(HotkeyTarget.Unmute);
+
+    private async Task StartRecordingAsync(HotkeyTarget target)
     {
         if (IsRecording)
         {
+            var same = target == _recordTarget;
             CancelRecording();
-            return;
+            if (same)
+            {
+                return;
+            }
         }
 
-        // The tray must not react to (or swallow) the old hotkey while a new one is pressed.
+        // The tray must not react to (or swallow) the old hotkeys while a new one is pressed.
         await TrayClient.SendAsync(new TrayRequest(TrayCommand.SuspendHotkey));
         _recorder = new HotkeyRecorder();
         _recordHook = new InputHook
@@ -664,28 +756,23 @@ public sealed partial class SettingsViewModel : ObservableObject
             return;
         }
 
+        _recordTarget = target;
         IsRecording = true;
-        HotkeyText = Loc.T("RecorderPress");
+        SetTargetText(target, Loc.T("RecorderPress"));
         _recordTimer.Start();
     }
 
     [RelayCommand]
-    private void ClearHotkey()
-    {
-        CancelRecording();
-        Save(s => s.Hotkey = null);
-        HotkeyText = HotkeyDisplay(null);
-        OnPropertyChanged(nameof(HasHotkey));
-    }
+    private void ClearHotkey() => Assign(HotkeyTarget.Main, null);
 
     [RelayCommand]
-    private void DefaultHotkey()
-    {
-        CancelRecording();
-        Save(s => s.Hotkey = HotkeyBinding.Default);
-        HotkeyText = HotkeyDisplay(HotkeyBinding.Default);
-        OnPropertyChanged(nameof(HasHotkey));
-    }
+    private void ClearMuteHotkey() => Assign(HotkeyTarget.Mute, null);
+
+    [RelayCommand]
+    private void ClearUnmuteHotkey() => Assign(HotkeyTarget.Unmute, null);
+
+    [RelayCommand]
+    private void DefaultHotkey() => Assign(HotkeyTarget.Main, HotkeyBinding.Default);
 
     /// <summary>Window lost the focus, page changed or window closes: stop recording, keep the old hotkey.</summary>
     public void CancelRecording()
@@ -696,7 +783,51 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
 
         StopRecording();
-        HotkeyText = HotkeyDisplay(Settings.Hotkey);
+        RefreshHotkeyTexts(Settings);
+    }
+
+    /// <summary>Saves a hotkey; the same combination is removed from the other two (one key, one action).</summary>
+    private void Assign(HotkeyTarget target, HotkeyBinding? binding)
+    {
+        if (IsRecording)
+        {
+            StopRecording();
+        }
+
+        Save(s =>
+        {
+            if (binding is not null)
+            {
+                if (target != HotkeyTarget.Main && s.Hotkey == binding)
+                {
+                    s.Hotkey = null;
+                }
+
+                if (target != HotkeyTarget.Mute && s.MuteHotkey == binding)
+                {
+                    s.MuteHotkey = null;
+                }
+
+                if (target != HotkeyTarget.Unmute && s.UnmuteHotkey == binding)
+                {
+                    s.UnmuteHotkey = null;
+                }
+            }
+
+            switch (target)
+            {
+                case HotkeyTarget.Main:
+                    s.Hotkey = binding;
+                    break;
+                case HotkeyTarget.Mute:
+                    s.MuteHotkey = binding;
+                    break;
+                default:
+                    s.UnmuteHotkey = binding;
+                    break;
+            }
+        });
+        RefreshHotkeyTexts(Settings);
     }
 
     private void HandleRecorder(RecorderOutcome outcome)
@@ -709,24 +840,44 @@ public sealed partial class SettingsViewModel : ObservableObject
         switch (outcome)
         {
             case RecorderOutcome.Assigned when _recorder.Result is { } binding:
-                StopRecording();
-                Save(s => s.Hotkey = binding);
-                HotkeyText = HotkeyDisplay(binding);
-                OnPropertyChanged(nameof(HasHotkey));
+                Assign(_recordTarget, binding);
                 break;
             case RecorderOutcome.Cleared:
-                StopRecording();
-                Save(s => s.Hotkey = null);
-                HotkeyText = HotkeyDisplay(null);
-                OnPropertyChanged(nameof(HasHotkey));
+                Assign(_recordTarget, null);
                 break;
             default:
                 var held = _recorder.HeldModifiers;
-                HotkeyText = held == HotkeyModifiers.None
+                SetTargetText(_recordTarget, held == HotkeyModifiers.None
                     ? Loc.T(_recorder.HasPendingClear ? "RecorderPendingClear" : "RecorderPress")
-                    : HotkeyBinding.DisplayPartial(held);
+                    : HotkeyBinding.DisplayPartial(held));
                 break;
         }
+    }
+
+    private void SetTargetText(HotkeyTarget target, string text)
+    {
+        switch (target)
+        {
+            case HotkeyTarget.Main:
+                HotkeyText = text;
+                break;
+            case HotkeyTarget.Mute:
+                MuteHotkeyText = text;
+                break;
+            default:
+                UnmuteHotkeyText = text;
+                break;
+        }
+    }
+
+    private void RefreshHotkeyTexts(MuteitSettings s)
+    {
+        HotkeyText = HotkeyDisplay(s.Hotkey);
+        MuteHotkeyText = HotkeyDisplay(s.MuteHotkey);
+        UnmuteHotkeyText = HotkeyDisplay(s.UnmuteHotkey);
+        OnPropertyChanged(nameof(HasHotkey));
+        OnPropertyChanged(nameof(HasMuteHotkey));
+        OnPropertyChanged(nameof(HasUnmuteHotkey));
     }
 
     private void StopRecording()
@@ -795,7 +946,7 @@ public sealed partial class SettingsViewModel : ObservableObject
             ExitStateIndex = (int)Settings.ExitState;
             OverlayVisibilityIndex = (int)Settings.OverlayVisibility;
             OverlayStyleIndex = (int)Settings.OverlayStyle;
-            ThemeIndex = (int)Settings.Theme;
+            ThemeIndex = Math.Max(0, Array.IndexOf(ThemeOrder, Settings.Theme));
         }
         finally
         {
@@ -819,4 +970,18 @@ public sealed partial class SettingsViewModel : ObservableObject
             // nothing to open
         }
     }
+}
+
+/// <summary>Which hotkey the recorder fills.</summary>
+internal enum HotkeyTarget
+{
+    Main,
+    Mute,
+    Unmute,
+}
+
+/// <summary>Indexer for XAML: <c>IsEnabled="{Binding Editable[Mode]}"</c> – false when the administrator locked the setting.</summary>
+public sealed class SettingLocks(MachineDefaults defaults)
+{
+    public bool this[string name] => !defaults.IsLocked(name);
 }

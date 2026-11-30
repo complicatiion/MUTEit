@@ -105,6 +105,15 @@ public static class AccentRules
     public static readonly Rgb LightBackground = Rgb.FromHex("#F3F4F6");
     public static readonly Rgb MutedRed = Rgb.FromHex("#E5484D");
 
+    /// <summary>"Live" in the state symbols (tray, taskbar, overlay, state card): MUTEit Teal, independent of the accent; red stays "muted".</summary>
+    public static readonly Rgb Live = TealDark;
+
+    /// <summary>"Live" as text / ring on light windows (5.5 : 1 on white).</summary>
+    public static readonly Rgb LiveOnLight = TealLight;
+
+    /// <summary>Glyph on the Teal disc.</summary>
+    public static readonly Rgb OnLive = Rgb.FromHex("#1A1D23");
+
     private static readonly Rgb White = new(255, 255, 255);
     private static readonly Rgb Ink = Rgb.FromHex("#0F1A1A");
 

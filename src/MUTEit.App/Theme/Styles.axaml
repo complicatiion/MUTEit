@@ -1,6 +1,15 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
+  <!--
+    One width for every control on the right side of a card (buttons, drop-downs, pills, screen pills, the display
+    of the overlay position): the whole app looks uniform. Device-independent pixels, scaled by Windows with the DPI.
+    Fits the longest label in English and German ("Stumm-Ton testen", "GitHub-Repository").
+  -->
+  <Styles.Resources>
+    <x:Double x:Key="ControlWidth">188</x:Double>
+  </Styles.Resources>
+
   <!-- ===================================================== Base -->
   <Style Selector="Window">
     <Setter Property="Background" Value="{DynamicResource BrushBgApp}" />
@@ -173,14 +182,69 @@
 
   <!-- Status page: on/off, pause and resume always the same width -->
   <Style Selector="Button.action">
-    <Setter Property="MinWidth" Value="180" />
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
   </Style>
 
   <!-- Same width for stacked / related actions (gamma range, open folder) -->
   <Style Selector="Button.wide">
-    <Setter Property="MinWidth" Value="190" />
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="ComboBox.wide">
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
+    <Setter Property="MinWidth" Value="0" />
+  </Style>
+  <Style Selector="Border.pill.wide">
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
+  </Style>
+  <Style Selector="Border.pill.wide > TextBlock">
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+  </Style>
+  <!-- Button rows that may wrap in a narrow window (export / import / reset, About links) -->
+  <Style Selector="WrapPanel.buttons > Button">
+    <Setter Property="Margin" Value="5" />
+  </Style>
+
+  <!-- Export / import / reset: one row, three equal buttons as wide as the longest label (at most ControlWidth) -->
+  <Style Selector="UniformGrid.row3 > Button">
+    <Setter Property="Margin" Value="5,0" />
+    <Setter Property="MaxWidth" Value="{StaticResource ControlWidth}" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Right-hand column of a card row: controls stacked, all the same width -->
+  <Style Selector="StackPanel.stack">
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
+    <Setter Property="Spacing" Value="8" />
+    <Setter Property="VerticalAlignment" Value="Top" />
+  </Style>
+
+  <!-- Screen pills (overlay position): selectable, accent when chosen; long names scroll (MarqueeText) -->
+  <Style Selector="Button.screen">
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="12,0" />
+    <Setter Property="CornerRadius" Value="999" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Background" Value="{DynamicResource BrushSurfaceRaised}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BrushBorder}" />
+    <Setter Property="Foreground" Value="{DynamicResource BrushTextSecondary}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.screen.selected">
+    <Setter Property="Background" Value="{DynamicResource BrushAccentSoft}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
+    <Setter Property="Foreground" Value="{DynamicResource BrushAccent}" />
+  </Style>
+  <Style Selector="Button.screen.selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource BrushAccentSoft}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BrushAccentHover}" />
+    <Setter Property="Foreground" Value="{DynamicResource BrushAccent}" />
   </Style>
 
   <!-- Main action: filled accent, dark text (contrast 10:1) -->
@@ -273,6 +337,15 @@
     <Setter Property="Background" Value="{DynamicResource BrushAccentSoft}" />
     <Setter Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
   </Style>
+  <!-- Small hotkey box (extra hotkeys), same width as the buttons -->
+  <Style Selector="Button.recorder.compact">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Padding" Value="12,5" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button.recorder.compact TextBlock.keys">
+    <Setter Property="FontSize" Value="13" />
+  </Style>
 
   <!-- Microphone state disc on the status card -->
   <Style Selector="Border.state">
@@ -280,13 +353,13 @@
     <Setter Property="Height" Value="76" />
     <Setter Property="CornerRadius" Value="38" />
     <Setter Property="BorderThickness" Value="3" />
-    <Setter Property="Background" Value="{DynamicResource BrushAccentSoft}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
+    <Setter Property="Background" Value="{DynamicResource BrushLiveSoft}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource BrushLive}" />
   </Style>
   <Style Selector="Border.state PathIcon">
     <Setter Property="Width" Value="34" />
     <Setter Property="Height" Value="34" />
-    <Setter Property="Foreground" Value="{DynamicResource BrushAccent}" />
+    <Setter Property="Foreground" Value="{DynamicResource BrushLive}" />
   </Style>
   <Style Selector="Border.state.muted">
     <Setter Property="Background" Value="{DynamicResource BrushMutedSoft}" />
@@ -305,6 +378,9 @@
   <Style Selector="TextBlock.hero.muted">
     <Setter Property="Foreground" Value="{DynamicResource BrushMutedText}" />
   </Style>
+  <Style Selector="TextBlock.hero.live">
+    <Setter Property="Foreground" Value="{DynamicResource BrushLive}" />
+  </Style>
   <!-- Mute button (main action while live): red, so it reads as "this mutes" -->
   <Style Selector="Button.primary.mute">
     <Setter Property="Background" Value="{DynamicResource BrushMuted}" />
@@ -314,6 +390,23 @@
   <Style Selector="Button.primary.mute:pointerover /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="#D63B40" />
     <Setter Property="BorderBrush" Value="#D63B40" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+
+  <!-- Mute / unmute button: white text and icon in both states (red "mute", accent "unmute") -->
+  <Style Selector="Button.mictoggle:not(:disabled)">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.mictoggle:not(:disabled):pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.mictoggle:not(:disabled):pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.mictoggle:not(:disabled) TextBlock">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.mictoggle:not(:disabled) PathIcon">
     <Setter Property="Foreground" Value="#FFFFFF" />
   </Style>
 
@@ -494,8 +587,8 @@
 
   <!-- ===================================================== Overlay position picker: display with corner dots -->
   <Style Selector="Border.display">
-    <Setter Property="Width" Value="132" />
-    <Setter Property="Height" Value="80" />
+    <Setter Property="Width" Value="{StaticResource ControlWidth}" />
+    <Setter Property="Height" Value="106" />
     <Setter Property="Padding" Value="6" />
     <Setter Property="CornerRadius" Value="8" />
     <Setter Property="Background" Value="{DynamicResource BrushSurfaceRaised}" />

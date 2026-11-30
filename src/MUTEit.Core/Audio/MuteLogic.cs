@@ -36,6 +36,9 @@ public enum MuteSource
     Startup,
     Mode,
     Exit,
+
+    /// <summary>Session locked / PC goes to sleep ("Mute when locked").</summary>
+    Lock,
 }
 
 /// <summary>Mute modes as pure rules (tested in MUTEit.Core.Tests).</summary>
@@ -80,12 +83,19 @@ public static class MuteLogic
         };
     }
 
-    public static MuteAction OnExit(ExitMicState exit) => exit switch
+    /// <summary>
+    /// Exit state (normal exit, sign-out, crash). "Keep" in push-to-talk unmutes: there the microphone is only muted
+    /// because MUTEit holds it muted, and without MUTEit nobody could unmute it any more.
+    /// </summary>
+    public static MuteAction OnExit(ExitMicState exit, MuteMode mode = MuteMode.Toggle) => exit switch
     {
         ExitMicState.Mute => MuteAction.Mute,
         ExitMicState.Unmute => MuteAction.Unmute,
-        _ => MuteAction.None,
+        _ => mode == MuteMode.PushToTalk ? MuteAction.Unmute : MuteAction.None,
     };
+
+    /// <summary>Session locked or sleep: mute when the option is on.</summary>
+    public static MuteAction OnLock(MuteitSettings settings) => settings.MuteOnLock ? MuteAction.Mute : MuteAction.None;
 
     /// <summary>Target mute value of an action for the current state; null = nothing to do.</summary>
     public static bool? Target(MuteAction action, MicState current) => action switch
@@ -106,7 +116,7 @@ public static class MuteLogic
     /// <summary>Play the confirmation sound for this change?</summary>
     public static bool ShouldPlaySound(MuteitSettings settings, bool muted, MuteSource source)
     {
-        if (source is MuteSource.Startup or MuteSource.Exit or MuteSource.Mode)
+        if (source is MuteSource.Startup or MuteSource.Exit or MuteSource.Mode or MuteSource.Lock)
         {
             return false;
         }

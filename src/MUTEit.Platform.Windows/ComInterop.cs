@@ -160,6 +160,21 @@ internal interface IMMDevice
     void GetState(out uint state);
 }
 
+/// <summary>Peak meter of an endpoint ("speaking while muted").</summary>
+[ComImport]
+[Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioMeterInformation
+{
+    void GetPeakValue(out float peak);
+
+    void GetMeteringChannelCount(out uint count);
+
+    void GetChannelsPeakValues(uint count, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] float[] peaks);
+
+    void QueryHardwareSupport(out uint mask);
+}
+
 [ComImport]
 [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

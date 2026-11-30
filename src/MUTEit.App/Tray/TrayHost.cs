@@ -1,4 +1,5 @@
 using System.Windows.Forms;
+using MUTEit.Core.Diagnostics;
 using MUTEit.Platform.Windows;
 
 namespace MUTEit.App.Tray;
@@ -19,7 +20,16 @@ internal static class TrayHost
         TrayContext? context = null;
 
         // UI thread: log and keep running. Anything fatal: apply the exit state of the microphone first.
+        AppLog.ProcessKind = "tray";
         Application.ThreadException += (_, e) => TrayContext.LogError(e.Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            AppLog.Error("unobserved task exception", e.Exception);
+            e.SetObserved();
+        };
+
+        // Runtime shuts down without the normal exit path (e.g. Environment.Exit): exit state as well (applied once).
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => context?.EmergencyExit();
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             context?.EmergencyExit();

@@ -19,6 +19,14 @@ public partial class MainWindow : Window, IDialogs
         Closing += (_, _) => _viewModel?.Shutdown();
         Opened += (_, _) => FitToScreen();
 
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == WindowStateProperty)
+            {
+                _viewModel?.SetActive(WindowState != WindowState.Minimized);
+            }
+        };
+
         // Recording a hotkey ends when the window loses the focus (the old hotkey stays).
         Deactivated += (_, _) => _viewModel?.CancelRecording();
         DataContextChanged += (_, _) =>

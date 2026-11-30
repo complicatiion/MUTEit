@@ -209,6 +209,9 @@ public sealed partial class SettingsViewModel
     private bool _overlayClickToggles;
 
     [ObservableProperty]
+    private bool _overlayHideFullscreen;
+
+    [ObservableProperty]
     private bool _taskbarButton;
 
     [ObservableProperty]
@@ -217,10 +220,8 @@ public sealed partial class SettingsViewModel
     [ObservableProperty]
     private int _overlayStyleIndex;
 
-    [ObservableProperty]
-    private DeviceOption? _selectedScreen;
-
-    public ObservableCollection<DeviceOption> ScreenOptions { get; } = [];
+    /// <summary>One pill per screen (primary first).</summary>
+    public ObservableCollection<ScreenChoice> ScreenOptions { get; } = [];
 
     public IReadOnlyList<string> OverlayStyleNames => [Loc.T("OverlayStyleMic"), Loc.T("OverlayStyleLogo")];
 
@@ -264,14 +265,15 @@ public sealed partial class SettingsViewModel
         }
     }
 
-    partial void OnSelectedScreenChanged(DeviceOption? value)
+    /// <summary>Screen pill clicked: the overlay goes to the chosen corner of that screen (a free position becomes bottom right).</summary>
+    [RelayCommand]
+    private void SelectScreen(ScreenChoice? choice)
     {
-        if (value is null || _loading)
+        if (choice is null)
         {
             return;
         }
 
-        // Choosing a screen means "put it in a corner there": a free position becomes bottom right.
         if (OverlayAnchor == OverlayAnchor.Free)
         {
             OverlayAnchor = OverlayAnchor.BottomRight;
@@ -280,53 +282,37 @@ public sealed partial class SettingsViewModel
         var anchor = OverlayAnchor;
         Save(s =>
         {
-            s.OverlayScreen = value.Value;
+            s.OverlayScreen = choice.Value;
             s.OverlayAnchor = anchor;
         });
+        MarkScreen(Settings);
     }
 
-    /// <summary>Screens as the tray sees them; refreshed with every status poll (only when the list changed).</summary>
+    /// <summary>Screens as the tray sees them; refreshed with every status poll (only rebuilt when the list changed).</summary>
     private void UpdateScreens(IReadOnlyList<MUTEit.Core.Ipc.ScreenInfo> screens)
     {
-        var options = screens.Select(s => new DeviceOption(s.Id, s.Name)).ToList();
-        if (!options.SequenceEqual(ScreenOptions))
+        var same = screens.Count == ScreenOptions.Count
+                   && screens.Zip(ScreenOptions).All(p => p.First.Id == p.Second.Value && p.First.Name == p.Second.Name);
+        if (!same)
         {
-            var wasLoading = _loading;
-            _loading = true;
-            try
+            ScreenOptions.Clear();
+            foreach (var screen in screens)
             {
-                SelectedScreen = null;
-                ScreenOptions.Clear();
-                foreach (var option in options)
-                {
-                    ScreenOptions.Add(option);
-                }
-            }
-            finally
-            {
-                _loading = wasLoading;
+                var tip = screen.IsPrimary ? $"{screen.Name} · {Loc.T("ScreenPrimary")}" : screen.Name;
+                ScreenOptions.Add(new ScreenChoice(screen.Id, screen.Name, tip));
             }
         }
 
-        SelectScreen(Settings);
+        MarkScreen(Settings);
     }
 
-    private void SelectScreen(MuteitSettings s)
+    /// <summary>Selected pill = saved screen; a screen that is not connected right now: the primary one (the setting is kept).</summary>
+    private void MarkScreen(MuteitSettings s)
     {
-        var wasLoading = _loading;
-        _loading = true;
-        try
+        var target = ScreenOptions.FirstOrDefault(o => o.Value == s.OverlayScreen) ?? ScreenOptions.FirstOrDefault();
+        foreach (var option in ScreenOptions)
         {
-            var primary = ScreenOptions.FirstOrDefault();
-            var target = ScreenOptions.FirstOrDefault(o => o.Value == s.OverlayScreen) ?? primary;
-            if (!Equals(SelectedScreen, target))
-            {
-                SelectedScreen = target;
-            }
-        }
-        finally
-        {
-            _loading = wasLoading;
+            option.IsSelected = ReferenceEquals(option, target);
         }
     }
 
@@ -373,6 +359,7 @@ public sealed partial class SettingsViewModel
             OverlaySize = s.OverlaySize;
             OverlayOpacity = s.OverlayOpacity;
             OverlayClickToggles = s.OverlayClickToggles;
+            OverlayHideFullscreen = s.OverlayHideFullscreen;
             OverlayAnchor = s.OverlayAnchor;
             OverlayStyleIndex = (int)s.OverlayStyle;
             TaskbarButton = s.TaskbarButton;
@@ -382,7 +369,7 @@ public sealed partial class SettingsViewModel
             _loading = wasLoading;
         }
 
-        SelectScreen(s);
+        MarkScreen(s);
         GeneralPreview = s.IconMode == IconMode.General ? LoadPreview(s.GeneralIconPath) : LoadAppPreview();
         MutedPreview = LoadPreview(s.MutedIconPath);
         UnmutedPreview = LoadPreview(s.UnmutedIconPath);
@@ -421,6 +408,8 @@ public sealed partial class SettingsViewModel
     }
 
     partial void OnOverlayClickTogglesChanged(bool value) => Save(s => s.OverlayClickToggles = value);
+
+    partial void OnOverlayHideFullscreenChanged(bool value) => Save(s => s.OverlayHideFullscreen = value);
 
     partial void OnTaskbarButtonChanged(bool value) => Save(s => s.TaskbarButton = value);
 
@@ -529,8 +518,16 @@ public sealed partial class SettingsViewModel
     [ObservableProperty]
     private bool _transparency;
 
+    /// <summary>Diagnostic log (muteit.log in the settings folder).</summary>
+    [ObservableProperty]
+    private bool _logEnabled;
+
     [ObservableProperty]
     private bool _useWindowsAccent;
+
+    /// <summary>State symbols in the accent colour instead of green.</summary>
+    [ObservableProperty]
+    private bool _statusAccent;
 
     [ObservableProperty]
     private string _accentHint = string.Empty;
@@ -542,10 +539,13 @@ public sealed partial class SettingsViewModel
         new LanguageOption("LangDe", "avares://MUTEit/Assets/flag-de.png"),
     ];
 
-    public IReadOnlyList<string> ThemeNames => [Loc.T("ThemeDark"), Loc.T("ThemeLight"), Loc.T("ThemeSystem")];
+    /// <summary>Order in the theme box: the Windows 11 designs first (Mica Dark = default).</summary>
+    private static readonly ThemeMode[] ThemeOrder = [ThemeMode.MicaDark, ThemeMode.MicaLight, ThemeMode.Dark, ThemeMode.Light, ThemeMode.System];
 
-    /// <summary>Mica exists on Windows 11 only.</summary>
-    public bool CanUseMica => SystemState.IsWindows11;
+    public IReadOnlyList<string> ThemeNames => [.. ThemeOrder.Select(t => Loc.T("Theme" + t))];
+
+    /// <summary>Transparency (Mica backdrop): Windows 11 and one of the Mica designs.</summary>
+    public bool CanUseTransparency => SystemState.IsWindows11 && Settings.Theme.IsMica();
 
     public string SettingsFilePath => _store.FilePath;
 
@@ -571,9 +571,11 @@ public sealed partial class SettingsViewModel
             Autostart = Platform.Windows.Autostart.IsEnabled();
             Notifications = s.Notifications;
             LanguageIndex = s.Language switch { "en" => 1, "de" => 2, _ => 0 };
-            ThemeIndex = (int)s.Theme;
+            ThemeIndex = Math.Max(0, Array.IndexOf(ThemeOrder, s.Theme));
             Transparency = s.Transparency;
+            LogEnabled = s.LogEnabled;
             UseWindowsAccent = s.UseWindowsAccent;
+            StatusAccent = s.StatusAccent;
             UpdateCheckEnabled = s.UpdateCheckEnabled;
         }
         finally
@@ -582,6 +584,19 @@ public sealed partial class SettingsViewModel
         }
 
         RefreshAccentHint();
+        OnPropertyChanged(nameof(CanUseTransparency));
+    }
+
+    partial void OnLogEnabledChanged(bool value)
+    {
+        if (_loading)
+        {
+            return;
+        }
+
+        Save(s => s.LogEnabled = value);
+        Core.Diagnostics.AppLog.Configure(_store.Directory, value);
+        Core.Diagnostics.AppLog.Info(value ? "log switched on" : "log switched off");
     }
 
     partial void OnAutostartChanged(bool value)
@@ -621,8 +636,10 @@ public sealed partial class SettingsViewModel
             return;
         }
 
-        Save(s => s.Theme = (ThemeMode)Math.Clamp(value, 0, 2));
+        var theme = ThemeOrder[Math.Clamp(value, 0, ThemeOrder.Length - 1)];
+        Save(s => s.Theme = theme);
         ApplyTheme();
+        OnPropertyChanged(nameof(CanUseTransparency));
     }
 
     partial void OnTransparencyChanged(bool value)
@@ -633,7 +650,7 @@ public sealed partial class SettingsViewModel
         }
 
         Save(s => s.Transparency = value);
-        Dialogs?.RefreshBackdrop();
+        ApplyTheme();
     }
 
     partial void OnUseWindowsAccentChanged(bool value)
@@ -644,6 +661,17 @@ public sealed partial class SettingsViewModel
         }
 
         Save(s => s.UseWindowsAccent = value);
+        ApplyTheme();
+    }
+
+    partial void OnStatusAccentChanged(bool value)
+    {
+        if (_loading)
+        {
+            return;
+        }
+
+        Save(s => s.StatusAccent = value);
         ApplyTheme();
     }
 
@@ -854,4 +882,24 @@ public sealed partial class SettingsViewModel
 
     [RelayCommand]
     private void OpenGitHub() => Open("https://github.com/complicatiion/MUTEit");
+}
+
+/// <summary>A screen as a selectable pill (display page, overlay position).</summary>
+public sealed class ScreenChoice(string value, string name, string tip) : ObservableObject
+{
+    private bool _isSelected;
+
+    /// <summary>Windows device name (\\.\DISPLAY1).</summary>
+    public string Value { get; } = value;
+
+    /// <summary>Short label, e.g. "Screen 1 · 2560×1440 ★".</summary>
+    public string Name { get; } = name;
+
+    public string Tip { get; } = tip;
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set => SetProperty(ref _isSelected, value);
+    }
 }

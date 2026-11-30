@@ -21,6 +21,9 @@ internal sealed class OverlayWindow : Form
     private bool _pressed;
     private bool _dragging;
     private byte _opacity = 230;
+    private readonly System.Windows.Forms.Timer _flashTimer = new() { Interval = 160 };
+    private int _flashSteps;
+    private byte? _flashAlpha;
 
     public OverlayWindow()
     {
@@ -30,7 +33,32 @@ internal sealed class OverlayWindow : Form
         TopMost = true;
         Text = "MUTEit Overlay";
         Cursor = Cursors.Hand;
+        _flashTimer.Tick += (_, _) => FlashStep();
     }
+
+    /// <summary>Blinks for about 3 s ("speaking while muted").</summary>
+    public void Flash()
+    {
+        _flashSteps = 18;
+        _flashTimer.Start();
+        FlashStep();
+    }
+
+    private void FlashStep()
+    {
+        if (_flashSteps-- <= 0)
+        {
+            _flashTimer.Stop();
+            _flashAlpha = null;
+        }
+        else
+        {
+            _flashAlpha = _flashSteps % 2 == 0 ? (byte)255 : (byte)50;
+        }
+
+        Push();
+    }
+
 
     /// <summary>Click without dragging.</summary>
     public event Action? Clicked;
@@ -81,9 +109,8 @@ internal sealed class OverlayWindow : Form
         {
             // ShowWithoutActivation: shown without taking the focus; the image is pushed when the handle is created.
             Show();
+            Push();
         }
-
-        Push();
 
         NativeApp.SetWindowPos(Handle, NativeApp.HWND_TOPMOST, 0, 0, 0, 0, NativeApp.SWP_NOMOVE | NativeApp.SWP_NOSIZE | NativeApp.SWP_NOACTIVATE);
     }
@@ -181,6 +208,7 @@ internal sealed class OverlayWindow : Form
     {
         if (disposing)
         {
+            _flashTimer.Dispose();
             _image?.Dispose();
             _image = null;
         }
@@ -211,7 +239,7 @@ internal sealed class OverlayWindow : Form
             {
                 BlendOp = NativeApp.AC_SRC_OVER,
                 BlendFlags = 0,
-                SourceConstantAlpha = _opacity,
+                SourceConstantAlpha = _flashAlpha ?? _opacity,
                 AlphaFormat = NativeApp.AC_SRC_ALPHA,
             };
             NativeApp.UpdateLayeredWindow(Handle, screenDc, ref target, ref size, memoryDc, ref source, 0, ref blend, NativeApp.ULW_ALPHA);

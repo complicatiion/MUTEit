@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using MUTEit.Core.Audio;
+using MUTEit.Core.Diagnostics;
 using MUTEit.Core.Settings;
 
 namespace MUTEit.Platform.Windows;
@@ -13,6 +14,7 @@ namespace MUTEit.Platform.Windows;
 public sealed class MicrophoneController : IDisposable
 {
     private static Guid _volumeIid = typeof(IAudioEndpointVolume).GUID;
+    private static Guid _meterIid = typeof(IAudioMeterInformation).GUID;
 
     /// <summary>Event context of MUTEit's own changes, so notifications can tell them apart from other programs.</summary>
     private static Guid _context = new("2B3C6A41-6D1E-4D7A-9E55-6F2A1C0D7E31");
@@ -131,6 +133,64 @@ public sealed class MicrophoneController : IDisposable
         }
     }
 
+    /// <summary>
+    /// "Lock level": sets every controlled microphone back to <paramref name="percent"/> when another program changed it.
+    /// Returns true when a level was corrected.
+    /// </summary>
+    public bool EnforceLevel(int percent)
+    {
+        var target = Math.Clamp(percent, 0, 100) / 100f;
+        var corrected = false;
+        foreach (var endpoint in _endpoints.Where(e => Math.Abs(e.Level - target) > 0.005f))
+        {
+            try
+            {
+                endpoint.Volume.SetMasterVolumeLevelScalar(target, ref _context);
+                endpoint.Level = target;
+                corrected = true;
+            }
+            catch (COMException)
+            {
+                // device vanished in the meantime
+            }
+        }
+
+        if (corrected)
+        {
+            Changed?.Invoke();
+        }
+
+        return corrected;
+    }
+
+    /// <summary>
+    /// Highest input peak (0 – 1) of the controlled microphones, null without meter. Whether a muted microphone still
+    /// reports its level depends on the driver – many do (software mute), some report silence.
+    /// </summary>
+    public float? PeakLevel()
+    {
+        float? peak = null;
+        foreach (var endpoint in _endpoints)
+        {
+            if (endpoint.Meter is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                endpoint.Meter.GetPeakValue(out var value);
+                peak = Math.Max(peak ?? 0, value);
+            }
+            catch (COMException)
+            {
+                // device vanished in the meantime
+            }
+        }
+
+        return peak;
+    }
+
     /// <summary>Re-reads the device list and states (resume from sleep, session unlock).</summary>
     public void Refresh() => Rebind();
 
@@ -189,6 +249,7 @@ public sealed class MicrophoneController : IDisposable
                     volume.GetMasterVolumeLevelScalar(out var level);
                     endpoint.Muted = muted;
                     endpoint.Level = level;
+                    endpoint.Meter = TryMeter(device);
                     endpoint.Callback = new VolumeCallback(this, endpoint);
                     volume.RegisterControlChangeNotify(endpoint.Callback);
                     _endpoints.Add(endpoint);
@@ -205,6 +266,19 @@ public sealed class MicrophoneController : IDisposable
         }
 
         Changed?.Invoke();
+    }
+
+    private static IAudioMeterInformation? TryMeter(IMMDevice device)
+    {
+        try
+        {
+            device.Activate(ref _meterIid, 0x17 /* CLSCTX_ALL */, IntPtr.Zero, out var instance);
+            return instance as IAudioMeterInformation;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException)
+        {
+            return null;
+        }
     }
 
     private IEnumerable<string> ResolveIds()
@@ -245,26 +319,50 @@ public sealed class MicrophoneController : IDisposable
             }
 
             AudioDevices.Release(endpoint.Volume);
+            if (endpoint.Meter is not null)
+            {
+                AudioDevices.Release(endpoint.Meter);
+            }
         }
 
         _endpoints.Clear();
     }
 
-    /// <summary>Device added / removed / default changed: rebind once, a moment later (Windows sends bursts).</summary>
+    /// <summary>
+    /// Device added / removed / default changed. Windows sends bursts (a USB headset: several devices, states and
+    /// default roles): rebind once, 400 ms after the last event – at the latest 2 s after the first one.
+    /// Runs on the UI thread.
+    /// </summary>
     private void QueueRebind()
     {
-        if (_rebindQueued || _disposed)
+        if (_disposed)
         {
             return;
         }
 
-        _rebindQueued = true;
-        _ = Task.Delay(400).ContinueWith(_ => _ui.Post(_ =>
+        var generation = ++_rebindGeneration;
+        if (!_rebindQueued)
         {
+            _rebindQueued = true;
+            _rebindFirst = Environment.TickCount64;
+        }
+
+        var delay = Environment.TickCount64 - _rebindFirst > 1600 ? 0 : 400;
+        _ = Task.Delay(delay).ContinueWith(_ => _ui.Post(_ =>
+        {
+            if (generation != _rebindGeneration || !_rebindQueued || _disposed)
+            {
+                return;
+            }
+
             _rebindQueued = false;
+            AppLog.Info("audio devices changed – rebinding");
             Rebind();
         }, null), TaskScheduler.Default);
     }
+
+    private int _rebindGeneration;
+    private long _rebindFirst;
 
     private void OnVolumeNotify(Endpoint endpoint, bool muted, float level)
     {
@@ -295,6 +393,8 @@ public sealed class MicrophoneController : IDisposable
         public IAudioEndpointVolume Volume { get; } = volume;
 
         public VolumeCallback? Callback { get; set; }
+
+        public IAudioMeterInformation? Meter { get; set; }
 
         public bool Muted { get; set; }
 

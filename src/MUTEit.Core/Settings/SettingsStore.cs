@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MUTEit.Core.Diagnostics;
 
 namespace MUTEit.Core.Settings;
 
@@ -21,13 +23,22 @@ public sealed class SettingsStore
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public SettingsStore(string? directory = null)
+    /// <param name="directory">Settings folder; null = %AppData%\MUTEit (portable: data next to the EXE).</param>
+    /// <param name="defaults">Machine defaults; null = %ProgramData%\MUTEit\defaults.json for the default folder (not portable).</param>
+    public SettingsStore(string? directory = null, MachineDefaults? defaults = null)
     {
         Directory = directory ?? DefaultDirectory();
         FilePath = Path.Combine(Directory, "settings.json");
+        Defaults = defaults ?? (directory is null && !IsPortable ? MachineDefaults.Load() : MachineDefaults.Empty);
     }
 
     public string Directory { get; }
+
+    /// <summary>Start values and locked settings of the machine (terminal server).</summary>
+    public MachineDefaults Defaults { get; }
+
+    /// <summary>The user already has a settings file (installer: check boxes are only start values).</summary>
+    public bool Exists => File.Exists(FilePath);
 
     public string FilePath { get; }
 
@@ -70,7 +81,7 @@ public sealed class SettingsStore
             imported.AutostartInitialized = current.AutostartInitialized;
             imported.OverlayX = current.OverlayX;
             imported.OverlayY = current.OverlayY;
-            imported.Normalize();
+            Defaults.Enforce(imported).Normalize();
             SaveUnlocked(imported);
             return imported;
         });
@@ -79,7 +90,9 @@ public sealed class SettingsStore
     /// <summary>Back to defaults; "Start with Windows" (registry) is not touched and not switched on again.</summary>
     public MuteitSettings Reset() => WithLock(() =>
     {
-        var fresh = new MuteitSettings { AutostartInitialized = true }.Normalize();
+        var fresh = Defaults.Start.Clone();
+        fresh.AutostartInitialized = true;
+        Defaults.Enforce(fresh).Normalize();
         SaveUnlocked(fresh);
         return fresh;
     });
@@ -89,40 +102,107 @@ public sealed class SettingsStore
     {
         var settings = LoadUnlocked();
         change(settings);
-        settings.Normalize();
+        Defaults.Enforce(settings).Normalize();
         SaveUnlocked(settings);
         return settings;
     });
 
+    /// <summary>Copy of the last file that loaded fine (written before every save).</summary>
+    public string BackupPath => FilePath + ".bak";
+
     private MuteitSettings LoadUnlocked()
+    {
+        if (!File.Exists(FilePath))
+        {
+            return Defaults.Enforce(Defaults.Start.Clone()).Normalize();
+        }
+
+        if (TryRead(FilePath) is { } loaded)
+        {
+            return Defaults.Enforce(loaded);
+        }
+
+        // Damaged (e.g. empty after a power cut): keep it for the user, then fall back to the last good copy.
+        TryBackupDamaged();
+        if (TryRead(BackupPath) is { } backup)
+        {
+            AppLog.Warn("settings.json was damaged – restored the last good copy (settings.json.bak)");
+            return Defaults.Enforce(backup);
+        }
+
+        AppLog.Warn("settings.json was damaged – started with the defaults (copy: settings.json.damaged)");
+        return Defaults.Enforce(Defaults.Start.Clone()).Normalize();
+    }
+
+    private static MuteitSettings? TryRead(string path)
     {
         try
         {
-            if (File.Exists(FilePath))
+            if (!File.Exists(path))
             {
-                var json = File.ReadAllText(FilePath);
-                var loaded = JsonSerializer.Deserialize<MuteitSettings>(json, Json);
-                if (loaded is not null)
-                {
-                    return loaded.Normalize();
-                }
+                return null;
             }
+
+            var json = ReadShared(path);
+            return string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<MuteitSettings>(json, Json)?.Normalize();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {
-            // Unreadable or damaged file: start with defaults, keep a copy for the user.
-            TryBackupDamaged();
+            return null;
         }
-
-        return new MuteitSettings().Normalize();
     }
 
+    /// <summary>Reads while a virus scanner or backup tool may have the file open; retries a few times.</summary>
+    private static string ReadShared(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(25 * (attempt + 1));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Atomic and durable: write a temp file, flush it to the disk, keep the previous file as .bak, then replace.
+    /// A power cut can never leave an empty settings.json behind. Retries while another program holds the file.
+    /// </summary>
     private void SaveUnlocked(MuteitSettings settings)
     {
         System.IO.Directory.CreateDirectory(Directory);
         var temp = FilePath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(settings, Json));
-        File.Move(temp, FilePath, overwrite: true);
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(settings, Json));
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(FilePath) && TryRead(FilePath) is not null)
+                {
+                    File.Copy(FilePath, BackupPath, overwrite: true);
+                }
+
+                File.Move(temp, FilePath, overwrite: true);
+                return;
+            }
+            catch (IOException ex) when (attempt < 4)
+            {
+                AppLog.Warn($"settings.json busy, retry {attempt + 1}", ex);
+                Thread.Sleep(40 * (attempt + 1));
+            }
+        }
     }
 
     private void TryBackupDamaged()

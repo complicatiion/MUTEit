@@ -1,4 +1,5 @@
 using MUTEit.Core.Audio;
+using MUTEit.Core.Diagnostics;
 using MUTEit.Core.Input;
 using MUTEit.Core.Localization;
 using MUTEit.Core.Settings;
@@ -283,6 +284,277 @@ public class MuteLogicTests
     }
 }
 
+public class LockAndExitTests
+{
+    [Fact]
+    public void Keep_unmutes_on_exit_only_in_push_to_talk()
+    {
+        Assert.Equal(MuteAction.None, MuteLogic.OnExit(ExitMicState.Keep, MuteMode.Toggle));
+        Assert.Equal(MuteAction.None, MuteLogic.OnExit(ExitMicState.Keep, MuteMode.PushToMute));
+        Assert.Equal(MuteAction.Unmute, MuteLogic.OnExit(ExitMicState.Keep, MuteMode.PushToTalk));
+        Assert.Equal(MuteAction.Mute, MuteLogic.OnExit(ExitMicState.Mute, MuteMode.PushToTalk));
+    }
+
+    [Fact]
+    public void Lock_mutes_only_when_switched_on_and_never_plays_a_sound()
+    {
+        var s = new MuteitSettings { SoundOnMute = true };
+        Assert.Equal(MuteAction.None, MuteLogic.OnLock(s));
+        s.MuteOnLock = true;
+        Assert.Equal(MuteAction.Mute, MuteLogic.OnLock(s));
+        Assert.False(MuteLogic.ShouldPlaySound(s, true, MuteSource.Lock));
+    }
+}
+
+public class ThemeMigrationTests
+{
+    [Fact]
+    public void Version_3_dark_becomes_mica_dark_other_themes_stay()
+    {
+        Assert.Equal(ThemeMode.MicaDark, SettingsStore.Parse("{\"Version\":3,\"Theme\":\"Dark\"}").Theme);
+        Assert.Equal(ThemeMode.Light, SettingsStore.Parse("{\"Version\":3,\"Theme\":\"Light\"}").Theme);
+        Assert.Equal(ThemeMode.System, SettingsStore.Parse("{\"Version\":3,\"Theme\":\"System\"}").Theme);
+
+        // A Dark chosen in 0.0.4 or later is kept.
+        Assert.Equal(ThemeMode.Dark, SettingsStore.Parse("{\"Version\":4,\"Theme\":\"Dark\"}").Theme);
+    }
+
+    [Fact]
+    public void Transparency_is_off_by_default_existing_choice_is_kept()
+    {
+        Assert.False(new MuteitSettings().Normalize().Transparency);
+        Assert.True(SettingsStore.Parse("{\"Version\":4,\"Transparency\":true}").Transparency);
+        Assert.False(SettingsStore.Parse("{\"Version\":4,\"Transparency\":false,\"UseWindowsAccent\":false}").Transparency);
+        Assert.False(SettingsStore.Parse("{\"Version\":4,\"Transparency\":false,\"UseWindowsAccent\":false}").UseWindowsAccent);
+        var migrated = SettingsStore.Parse("{\"Version\":3,\"Theme\":\"Dark\",\"Transparency\":true}");
+        Assert.True(migrated.Transparency);
+        Assert.Equal(ThemeMode.MicaDark, migrated.Theme);
+    }
+
+    [Fact]
+    public void Mica_themes_are_recognised()
+    {
+        Assert.True(ThemeMode.MicaDark.IsMica());
+        Assert.True(ThemeMode.MicaLight.IsMica());
+        Assert.False(ThemeMode.Dark.IsMica());
+        Assert.False(ThemeMode.System.IsMica());
+    }
+}
+
+public class StoreRobustnessTests
+{
+    [Fact]
+    public void Damaged_file_falls_back_to_the_last_good_copy()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "muteit-tests-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SettingsStore(dir);
+            store.Update(s => s.Mode = MuteMode.PushToTalk);
+            store.Update(s => s.OverlayEnabled = true);   // .bak = state with PushToTalk
+            File.WriteAllText(store.FilePath, string.Empty); // e.g. power cut
+
+            var loaded = store.Load();
+            Assert.Equal(MuteMode.PushToTalk, loaded.Mode);
+            Assert.True(File.Exists(store.FilePath + ".damaged"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public void Damaged_file_without_backup_gives_defaults()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "muteit-tests-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var store = new SettingsStore(dir);
+            File.WriteAllText(store.FilePath, "{ not json");
+            Assert.Equal(MuteMode.Toggle, store.Load().Mode);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+}
+
+public class AppLogTests
+{
+    [Fact]
+    public void Info_only_with_the_switch_fatal_always()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "muteit-log-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            AppLog.Configure(dir, enabled: false);
+            AppLog.Info("hidden");
+            AppLog.Fatal("crash", new InvalidOperationException("boom"));
+            var text = File.ReadAllText(Path.Combine(dir, AppLog.FileName));
+            Assert.DoesNotContain("hidden", text, StringComparison.Ordinal);
+            Assert.Contains("boom", text, StringComparison.Ordinal);
+
+            AppLog.Configure(dir, enabled: true);
+            AppLog.Info("visible");
+            Assert.Contains("visible", File.ReadAllText(Path.Combine(dir, AppLog.FileName)), StringComparison.Ordinal);
+        }
+        finally
+        {
+            AppLog.Configure(Path.GetTempPath(), enabled: false);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public void Log_rotates_above_one_megabyte()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "muteit-log-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, AppLog.FileName), new string('x', 1024 * 1024 + 10));
+            AppLog.Configure(dir, enabled: true);
+            AppLog.Info("after rotation");
+            Assert.True(File.Exists(Path.Combine(dir, "muteit.1.log")));
+            Assert.True(new FileInfo(Path.Combine(dir, AppLog.FileName)).Length < 1024);
+        }
+        finally
+        {
+            AppLog.Configure(Path.GetTempPath(), enabled: false);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+}
+
+public class InstallerDefaultsTests
+{
+    [Fact]
+    public void Check_boxes_are_parsed_and_applied()
+    {
+        var values = InstallerDefaults.Parse(["--setup-defaults", "autostart=0", "overlay=1", "taskbar=0", "transparency=0", "accent=1", "unknown=1"]);
+        Assert.Equal(5, values.Count);
+
+        var s = new MuteitSettings();
+        InstallerDefaults.Apply(s, values);
+        Assert.False(s.AutostartDefault);
+        Assert.True(s.OverlayEnabled);
+        Assert.False(s.TaskbarButton);
+        Assert.False(s.Transparency);
+        Assert.True(s.UseWindowsAccent);
+    }
+}
+
+public class MachineDefaultsTests
+{
+    private static string TempDir() => Path.Combine(Path.GetTempPath(), "muteit-md-" + Guid.NewGuid().ToString("N"));
+
+    [Fact]
+    public void Start_values_and_locks_are_read()
+    {
+        var d = MachineDefaults.Parse("""{ "Settings": { "Mode": "PushToTalk", "OverlayEnabled": true }, "Locked": [ "mode", "Version", "Nope" ] }""");
+        Assert.Equal(MuteMode.PushToTalk, d.Start.Mode);
+        Assert.True(d.Start.OverlayEnabled);
+        Assert.True(d.IsLocked("Mode"));
+        Assert.False(d.IsLocked("Version"));
+        Assert.Single(d.Locked);
+    }
+
+    [Fact]
+    public void New_user_gets_start_values_locked_values_always_win()
+    {
+        var dir = TempDir();
+        try
+        {
+            var d = MachineDefaults.Parse("""{ "Settings": { "Mode": "PushToTalk", "Transparency": false }, "Locked": [ "Mode" ] }""");
+            var store = new SettingsStore(dir, d);
+            var first = store.Load();
+            Assert.Equal(MuteMode.PushToTalk, first.Mode);
+            Assert.False(first.Transparency);
+
+            // Unlocked setting can be changed, locked one is put back.
+            var changed = store.Update(s =>
+            {
+                s.Transparency = true;
+                s.Mode = MuteMode.Toggle;
+            });
+            Assert.True(changed.Transparency);
+            Assert.Equal(MuteMode.PushToTalk, changed.Mode);
+            Assert.Equal(MuteMode.PushToTalk, store.Reset().Mode);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public void Defaults_file_is_written_only_once()
+    {
+        var dir = TempDir();
+        try
+        {
+            Assert.True(MachineDefaults.WriteIfMissing(dir, j => InstallerDefaults.Fill(j, InstallerDefaults.Parse(["overlay=1"]))));
+            Assert.False(MachineDefaults.WriteIfMissing(dir, j => InstallerDefaults.Fill(j, InstallerDefaults.Parse(["overlay=0"]))));
+            Assert.True(MachineDefaults.Load(dir).Start.OverlayEnabled);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public void Broken_defaults_file_is_ignored()
+    {
+        var dir = TempDir();
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, MachineDefaults.FileName), "{ broken");
+            Assert.Empty(MachineDefaults.Load(dir).Locked);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+}
+
+public class ExtraHotkeyTests
+{
+    [Fact]
+    public void Extra_hotkeys_are_saved_and_invalid_ones_dropped()
+    {
+        var s = SettingsStore.Parse("{\"MuteHotkey\":{\"Key\":119,\"Modifiers\":\"Control\"},\"UnmuteHotkey\":{\"Key\":1}}");
+        Assert.NotNull(s.MuteHotkey);
+        Assert.Null(s.UnmuteHotkey); // left mouse button is not allowed
+    }
+}
+
 public class AccentRulesTests
 {
     [Theory]
@@ -344,8 +616,17 @@ public class SettingsTests
         Assert.False(s.OverlayEnabled);
         Assert.False(s.TaskbarButton);
         Assert.False(s.Transparency);
-        Assert.False(s.UseWindowsAccent);
-        Assert.Equal(ThemeMode.Dark, s.Theme);
+        Assert.True(s.UseWindowsAccent);
+        Assert.True(s.AutostartDefault);
+        Assert.False(s.StatusAccent);
+        Assert.False(s.LockLevel);
+        Assert.False(s.SpeakingHint);
+        Assert.False(s.OverlayHideFullscreen);
+        Assert.Null(s.MuteHotkey);
+        Assert.Null(s.UnmuteHotkey);
+        Assert.Equal(ThemeMode.MicaDark, s.Theme);
+        Assert.False(s.MuteOnLock);
+        Assert.False(s.LogEnabled);
         Assert.False(s.UpdateCheckEnabled);
         Assert.False(s.Notifications);
         Assert.Equal(OverlayVisibility.Always, s.OverlayVisibility);
@@ -457,5 +738,42 @@ public class SettingsTests
             Assert.False(string.IsNullOrWhiteSpace(en), key);
             Assert.False(string.IsNullOrWhiteSpace(de), key);
         }
+    }
+}
+
+/// <summary>XAML resource dictionaries: a key twice in the same dictionary stops the settings window at start.</summary>
+public class XamlResourceTests
+{
+    [Fact]
+    public void No_duplicate_keys_in_one_dictionary()
+    {
+        // Repository root: above the test output (or MUTEIT_REPO when the tests run from a copy).
+        var dir = new DirectoryInfo(Environment.GetEnvironmentVariable("MUTEIT_REPO") ?? AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "MUTEit.slnx")))
+        {
+            dir = dir.Parent;
+        }
+
+        Assert.NotNull(dir);
+        var xaml = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+        var files = Directory.GetFiles(Path.Combine(dir!.FullName, "src"), "*.axaml", SearchOption.AllDirectories);
+        Assert.NotEmpty(files);
+
+        var duplicates = new List<string>();
+        foreach (var file in files)
+        {
+            var doc = System.Xml.Linq.XDocument.Load(file);
+            foreach (var parent in doc.Descendants())
+            {
+                duplicates.AddRange(parent.Elements()
+                    .Select(e => (string?)e.Attribute(xaml + "Key"))
+                    .Where(k => k is not null)
+                    .GroupBy(k => k)
+                    .Where(g => g.Count() > 1)
+                    .Select(g => $"{Path.GetFileName(file)}: {g.Key}"));
+            }
+        }
+
+        Assert.Empty(duplicates);
     }
 }

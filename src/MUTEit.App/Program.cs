@@ -14,7 +14,8 @@ namespace MUTEit.App;
 /// <item><term>--toggle / --mute / --unmute</term><description>Switch the microphone of the running tray (scripts, Stream Deck, jump list).</description></item>
 /// <item><term>--taskbar</term><description>Pinned taskbar switch: switches the taskbar button on and starts the tray if needed.</description></item>
 /// <item><term>--register-autostart / --unregister-autostart</term><description>Installer: Run key of the current user; the tray keeps this choice.</description></item>
-/// <item><term>--setup overlay=0|1 taskbar=0|1</term><description>Installer: writes the chosen options into the settings of the current user.</description></item>
+/// <item><term>--setup-defaults [--machine] autostart=0|1 overlay=0|1 taskbar=0|1 transparency=0|1 accent=0|1</term><description>Installer check boxes as start values:
+/// user settings (only if the user has none yet) or, with --machine, %ProgramData%\MUTEit\defaults.json (only if missing).</description></item>
 /// <item><term>--exit</term><description>Installer / update / jump list: ask the running tray to apply the exit state and quit.</description></item>
 /// </list>
 /// Tray and settings code live in separate classes so that the tray process never loads Avalonia.
@@ -41,30 +42,9 @@ internal static class Program
             return ok ? 0 : 1;
         }
 
-        if (Has("--setup"))
+        if (Has("--setup-defaults"))
         {
-            return TrySetup(s =>
-            {
-                foreach (var arg in args)
-                {
-                    var parts = arg.Split('=', 2);
-                    if (parts.Length != 2)
-                    {
-                        continue;
-                    }
-
-                    var on = parts[1].Trim() is "1" or "true" or "on";
-                    switch (parts[0].Trim().ToLowerInvariant())
-                    {
-                        case "overlay":
-                            s.OverlayEnabled = on;
-                            break;
-                        case "taskbar":
-                            s.TaskbarButton = on;
-                            break;
-                    }
-                }
-            }) ? 0 : 1;
+            return SetupDefaults(args) ? 0 : 1;
         }
 
         if (Has("--exit"))
@@ -98,6 +78,41 @@ internal static class Program
         return RunTray(Has(Autostart.Argument) || Has(TaskbarArgument));
     }
 
+    /// <summary>
+    /// Installer check boxes = start values only. Machine: writes defaults.json once (system-wide install, elevated).
+    /// User: creates the settings of the installing user once and applies "Start with Windows"; an existing settings
+    /// file (update, reinstall) is left alone.
+    /// </summary>
+    private static bool SetupDefaults(string[] args)
+    {
+        var values = InstallerDefaults.Parse(args);
+        try
+        {
+            if (args.Contains("--machine", StringComparer.OrdinalIgnoreCase))
+            {
+                MachineDefaults.WriteIfMissing(MachineDefaults.DefaultDirectory(), json => InstallerDefaults.Fill(json, values));
+                return true;
+            }
+
+            var store = new SettingsStore();
+            if (store.Exists)
+            {
+                return true;
+            }
+
+            var settings = store.Update(s =>
+            {
+                InstallerDefaults.Apply(s, values);
+                s.AutostartInitialized = true;
+            });
+            return Autostart.Set(settings.AutostartDefault);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Installer helper: changes the settings file; never throws.</summary>
     private static bool TrySetup(Action<MuteitSettings> change)
     {
@@ -120,7 +135,8 @@ internal static class Program
     {
         try
         {
-            Process.Start(new ProcessStartInfo(ExePath, arguments) { UseShellExecute = false })?.Dispose();
+            Core.Diagnostics.AppLog.Info($"start {Path.GetFileName(ExePath)} {arguments}");
+            Process.Start(new ProcessStartInfo(ExePath, arguments) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory })?.Dispose();
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
